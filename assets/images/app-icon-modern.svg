@@ -1,0 +1,17 @@
+<svg width="432" height="432" viewBox="0 0 432 432" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="circleGradient" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B6E4F"/>
+      <stop offset="100%" stop-color="#13A87C"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer circle with gradient -->
+  <circle cx="216" cy="216" r="180" fill="url(#circleGradient)"/>
+
+  <!-- Microphone glyph (24x24 source, scaled to fit the circle) -->
+  <g transform="translate(216, 216) scale(12) translate(-12, -12)">
+    <path d="M12,14c1.66,0 3,-1.34 3,-3V5c0,-1.66 -1.34,-3 -3,-3S9,3.34 9,5v6c0,1.66 1.34,3 3,3zM17,11c0,2.76 -2.24,5 -5,5s-5,-2.24 -5,-5H5c0,3.53 2.61,6.43 6,6.92V21h2v-3.08c3.39,-0.49 6,-3.39 6,-6.92h-2z"
+          fill="#FFFFFF"/>
+  </g>
+</svg>
