@@ -23,9 +23,25 @@ class Prefs(context: Context) {
             .putString(KEY_OUTPUT, if (value == CommunicationRouter.Output.SPEAKER) OUTPUT_SPEAKER else OUTPUT_EARPIECE)
             .apply()
 
+    /** Shizuku upgrade: keep the earbuds' call-audio profiles off while routing is enabled. */
+    var shizukuUpgradeEnabled: Boolean
+        get() = sp.getBoolean(KEY_SHIZUKU_UPGRADE, false)
+        set(value) = sp.edit().putBoolean(KEY_SHIZUKU_UPGRADE, value).apply()
+
+    /**
+     * JSON snapshot of the per-device connection policies we overrode (from
+     * HfpPolicyService.applyPolicy), kept so restore works even after process death.
+     * Empty when no override is in force.
+     */
+    var savedPolicies: String
+        get() = sp.getString(KEY_SAVED_POLICIES, "") ?: ""
+        set(value) = sp.edit().putString(KEY_SAVED_POLICIES, value).apply()
+
     companion object {
         private const val KEY_ENABLED = "enabled"
         private const val KEY_OUTPUT = "output"
+        private const val KEY_SHIZUKU_UPGRADE = "shizuku_upgrade"
+        private const val KEY_SAVED_POLICIES = "saved_policies"
         private const val OUTPUT_EARPIECE = "earpiece"
         private const val OUTPUT_SPEAKER = "speaker"
     }

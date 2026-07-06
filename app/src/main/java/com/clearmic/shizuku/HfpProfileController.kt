@@ -1,34 +1,47 @@
 package com.clearmic.shizuku
 
 /**
- * Optional premium path: keep listening through the earbuds (A2DP) while the call mic
- * falls back to the phone's built-in mic + Clear Calling.
+ * Reliability upgrade: while routing is enabled, set the connected earbuds' call-audio
+ * profiles (HFP, and LE Audio on 13+) to CONNECTION_POLICY_FORBIDDEN so the Bluetooth stack
+ * never claims the call route at all. Calls then land on the phone mic + earpiece/speaker
+ * natively — no route fight — and the earbuds keep A2DP for media between calls.
  *
- * The only way to achieve the "earbuds out + phone mic" split without root is to drop the
- * headset's Hands-Free Profile (HFP) connection while leaving A2DP (media) connected.
- * A normal app cannot toggle a system Bluetooth profile, but a Shizuku-backed process
- * (ADB shell privilege, no root) can call the hidden
- * BluetoothHeadset#setConnectionPolicy(device, CONNECTION_POLICY_FORBIDDEN) / connect()
- * via reflection.
+ * Honest scope note: this does NOT keep call audio in the earbuds. Android cannot carry
+ * call audio over A2DP; with call-audio profiles off, the buds simply sit calls out.
  *
- * This is intentionally a stub: the reflective hidden-API calls must be validated on a
- * real Pixel 10 with Shizuku running, so we ship the public-API path first (see
- * [com.clearmic.audio.CommunicationRouter]) and light this up after device testing.
+ * Toggling a system Bluetooth profile needs BLUETOOTH_PRIVILEGED, which a normal app can
+ * never hold — but Shizuku's shell uid does, so the real work happens in
+ * [HfpPolicyService] running under Shizuku (no root needed).
  */
-interface HfpProfileController {
-    /** True once Shizuku is installed, running, and has granted permission. */
-    val isAvailable: Boolean
+enum class ShizukuStatus {
+    /** Shizuku app is not installed. */
+    NOT_INSTALLED,
 
-    /** Forbid HFP on the active headset so call audio stays on A2DP and the mic falls back to the phone. */
-    fun suspendHeadsetHfp(): Boolean
+    /** Installed but its service isn't running (needs a start via wireless debugging/root). */
+    NOT_RUNNING,
 
-    /** Restore HFP so the headset works normally again after the call. */
-    fun restoreHeadsetHfp(): Boolean
+    /** Running, but the user hasn't granted this app the Shizuku permission. */
+    NO_PERMISSION,
+
+    /** Ready to apply. */
+    READY,
+
+    /** Call-audio profiles are currently forbidden for at least one headset. */
+    APPLIED,
+
+    /** Last operation failed — see the route log. */
+    FAILED,
 }
 
-/** No-op implementation used until the Shizuku integration is validated on-device. */
-class NoopHfpProfileController : HfpProfileController {
-    override val isAvailable: Boolean = false
-    override fun suspendHeadsetHfp(): Boolean = false
-    override fun restoreHeadsetHfp(): Boolean = false
+interface HfpProfileController {
+    fun status(): ShizukuStatus
+
+    /** Ask Shizuku for permission (result arrives via the listener in MainActivity). */
+    fun requestPermission()
+
+    /**
+     * Forbid (true) or restore (false) the call-audio profiles of connected headsets.
+     * Returns true when the operation succeeded or there was nothing to do.
+     */
+    suspend fun setCallAudioForbidden(forbid: Boolean): Boolean
 }

@@ -19,6 +19,11 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
+            // No dedicated release keystore yet (personal sideload only, not Play Store) —
+            // reuse the auto-generated debug keystore so assembleRelease is installable,
+            // same convention as ps5-tracker/mobile. Swap for a real keystore before
+            // any Play Store submission.
+            signingConfig = signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -34,6 +39,8 @@ android {
     }
     buildFeatures {
         compose = true
+        aidl = true
+        buildConfig = true
     }
 }
 
@@ -47,4 +54,8 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.lifecycle:lifecycle-service:2.8.7")
     implementation("androidx.core:core-ktx:1.15.0")
+    // Shizuku: shell-privileged helper for toggling the earbuds' call-audio profiles.
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
+    implementation("org.lsposed.hiddenapibypass:hiddenapibypass:4.3")
 }

@@ -3,6 +3,7 @@ package com.clearmic.audio
 import android.content.Context
 import android.media.AudioManager
 import android.util.Log
+import com.clearmic.core.DiagnosticsLog
 import java.util.concurrent.Executor
 
 /**
@@ -28,6 +29,7 @@ class CallStateMonitor(
         if (inCall == lastInCall) return@OnModeChangedListener
         lastInCall = inCall
         Log.i(TAG, "Audio mode -> $mode (inCall=$inCall)")
+        DiagnosticsLog.add("Call", "Audio mode -> ${modeName(mode)} (inCall=$inCall)")
         if (inCall) onCallActive() else onCallEnded()
     }
 
@@ -45,5 +47,14 @@ class CallStateMonitor(
 
     companion object {
         private const val TAG = "CallStateMonitor"
+
+        private fun modeName(mode: Int): String = when (mode) {
+            AudioManager.MODE_NORMAL -> "NORMAL"
+            AudioManager.MODE_RINGTONE -> "RINGTONE"
+            AudioManager.MODE_IN_CALL -> "IN_CALL"
+            AudioManager.MODE_IN_COMMUNICATION -> "IN_COMMUNICATION"
+            AudioManager.MODE_CALL_SCREENING -> "CALL_SCREENING"
+            else -> "MODE_$mode"
+        }
     }
 }

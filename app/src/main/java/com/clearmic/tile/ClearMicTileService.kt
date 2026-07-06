@@ -3,6 +3,7 @@ package com.clearmic.tile
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import com.clearmic.core.RouterState
+import com.clearmic.core.RouteStatus
 import com.clearmic.service.RoutingService
 
 /**
@@ -35,9 +36,13 @@ class ClearMicTileService : TileService() {
         val on = RouterState.enabled.value
         tile.state = if (on) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         tile.subtitle = when {
-            RouterState.active.value -> "Phone mic active"
-            on -> "Watching for calls"
-            else -> "Off"
+            !on -> "Off"
+            else -> when (RouterState.status.value) {
+                RouteStatus.HELD -> "Phone mic active"
+                RouteStatus.ASSERTING, RouteStatus.FIGHTING -> "Engaging…"
+                RouteStatus.LOST -> "Route lost"
+                RouteStatus.IDLE -> "Watching for calls"
+            }
         }
         tile.updateTile()
     }

@@ -1,0 +1,194 @@
+package com.clearmic.shizuku
+
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
+import android.content.Context
+import android.os.Build
+import android.util.Log
+import androidx.annotation.Keep
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import org.json.JSONArray
+import org.json.JSONObject
+import org.lsposed.hiddenapibypass.HiddenApiBypass
+
+/**
+ * Runs inside a Shizuku user service process under the shell uid (2000), which holds
+ * BLUETOOTH_PRIVILEGED — so the hidden BluetoothProfile#setConnectionPolicy() calls that a
+ * normal app can never make succeed here. This is what lets the app turn the earbuds'
+ * "Phone calls" toggle off/on programmatically.
+ *
+ * All Bluetooth work goes through the ordinary profile proxies; only setConnectionPolicy /
+ * getConnectionPolicy are hidden APIs, unlocked with HiddenApiBypass.
+ */
+@Keep
+@SuppressLint("MissingPermission") // shell uid holds BLUETOOTH_CONNECT + BLUETOOTH_PRIVILEGED
+class HfpPolicyService() : IHfpPolicyService.Stub() {
+
+    private var providedContext: Context? = null
+
+    /** Shizuku v13+ passes a Context when this constructor exists. */
+    @Keep
+    constructor(context: Context) : this() {
+        providedContext = context
+    }
+
+    init {
+        HiddenApiBypass.addHiddenApiExemptions("")
+    }
+
+    private val context: Context by lazy {
+        providedContext ?: systemContext()
+    }
+
+    private val adapter: BluetoothAdapter? by lazy {
+        (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+    }
+
+    override fun destroy() {
+        Log.i(TAG, "destroy() — exiting user service process")
+        System.exit(0)
+    }
+
+    override fun applyForbid(): String {
+        val results = JSONArray()
+        for (profile in callAudioProfiles()) {
+            withProfileProxy(profile) { proxy ->
+                val devices = runCatching { proxy.connectedDevices }.getOrDefault(emptyList())
+                for (device in devices) {
+                    val prev = getConnectionPolicy(proxy, device)
+                    val ok = setConnectionPolicy(proxy, device, POLICY_FORBIDDEN)
+                    Log.i(TAG, "forbid ${device.address} profile=$profile prev=$prev ok=$ok")
+                    results.put(
+                        JSONObject()
+                            .put("addr", device.address)
+                            .put("name", runCatching { device.name }.getOrNull() ?: device.address)
+                            .put("profile", profile)
+                            .put("prevPolicy", prev)
+                            .put("ok", ok),
+                    )
+                }
+            }
+        }
+        return results.toString()
+    }
+
+    override fun restore(savedJson: String): String {
+        val results = JSONArray()
+        val saved = runCatching { JSONArray(savedJson) }.getOrNull() ?: return results.toString()
+        // Group saved entries by profile so each proxy is opened once.
+        val byProfile = mutableMapOf<Int, MutableList<String>>()
+        for (i in 0 until saved.length()) {
+            val entry = saved.optJSONObject(i) ?: continue
+            if (!entry.optBoolean("ok", false)) continue
+            byProfile.getOrPut(entry.optInt("profile")) { mutableListOf() }
+                .add(entry.optString("addr"))
+        }
+        for ((profile, addrs) in byProfile) {
+            withProfileProxy(profile) { proxy ->
+                for (addr in addrs) {
+                    val device = runCatching { adapter?.getRemoteDevice(addr) }.getOrNull() ?: continue
+                    val ok = setConnectionPolicy(proxy, device, POLICY_ALLOWED)
+                    // Nudge the stack to bring the profile back up right away; policy alone
+                    // may wait for the next connection cycle.
+                    if (ok) runCatching { invokeHidden(proxy, "connect", device) }
+                    Log.i(TAG, "restore $addr profile=$profile ok=$ok")
+                    results.put(JSONObject().put("addr", addr).put("profile", profile).put("ok", ok))
+                }
+            }
+        }
+        return results.toString()
+    }
+
+    override fun dumpStatus(): String {
+        val sb = StringBuilder("uid=${android.os.Process.myUid()}")
+        for (profile in callAudioProfiles()) {
+            val listed = withProfileProxy(profile) { proxy ->
+                runCatching { proxy.connectedDevices }.getOrDefault(emptyList()).joinToString {
+                    "${it.address} policy=${getConnectionPolicy(proxy, it)}"
+                }
+            }
+            sb.append("; profile $profile: ").append(listed ?: "proxy unavailable")
+        }
+        return sb.toString()
+    }
+
+    private fun callAudioProfiles(): List<Int> = buildList {
+        add(BluetoothProfile.HEADSET)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) add(BluetoothProfile.LE_AUDIO)
+    }
+
+    private fun <T> withProfileProxy(profile: Int, block: (BluetoothProfile) -> T): T? {
+        val bt = adapter ?: run {
+            Log.w(TAG, "No BluetoothAdapter in shell process")
+            return null
+        }
+        val latch = CountDownLatch(1)
+        var proxy: BluetoothProfile? = null
+        val requested = bt.getProfileProxy(
+            context,
+            object : BluetoothProfile.ServiceListener {
+                override fun onServiceConnected(p: Int, pr: BluetoothProfile) {
+                    proxy = pr
+                    latch.countDown()
+                }
+
+                override fun onServiceDisconnected(p: Int) {}
+            },
+            profile,
+        )
+        if (!requested) {
+            Log.w(TAG, "getProfileProxy($profile) refused")
+            return null
+        }
+        if (!latch.await(3, TimeUnit.SECONDS)) {
+            Log.w(TAG, "getProfileProxy($profile) timed out")
+            return null
+        }
+        val p = proxy ?: return null
+        return try {
+            block(p)
+        } finally {
+            runCatching { bt.closeProfileProxy(profile, p) }
+        }
+    }
+
+    private fun setConnectionPolicy(proxy: BluetoothProfile, device: BluetoothDevice, policy: Int): Boolean =
+        runCatching {
+            proxy.javaClass
+                .getMethod("setConnectionPolicy", BluetoothDevice::class.java, Int::class.javaPrimitiveType)
+                .invoke(proxy, device, policy) as? Boolean ?: false
+        }.getOrElse {
+            Log.w(TAG, "setConnectionPolicy failed", it)
+            false
+        }
+
+    private fun getConnectionPolicy(proxy: BluetoothProfile, device: BluetoothDevice): Int =
+        runCatching {
+            proxy.javaClass
+                .getMethod("getConnectionPolicy", BluetoothDevice::class.java)
+                .invoke(proxy, device) as? Int ?: POLICY_UNKNOWN
+        }.getOrDefault(POLICY_UNKNOWN)
+
+    private fun invokeHidden(proxy: BluetoothProfile, method: String, device: BluetoothDevice) {
+        proxy.javaClass.getMethod(method, BluetoothDevice::class.java).invoke(proxy, device)
+    }
+
+    private fun systemContext(): Context {
+        val activityThread = Class.forName("android.app.ActivityThread")
+        val thread = activityThread.getMethod("systemMain").invoke(null)
+        return activityThread.getMethod("getSystemContext").invoke(thread) as Context
+    }
+
+    companion object {
+        private const val TAG = "HfpPolicyService"
+
+        // BluetoothProfile.CONNECTION_POLICY_* are @SystemApi; values are stable.
+        private const val POLICY_FORBIDDEN = 0
+        private const val POLICY_ALLOWED = 100
+        private const val POLICY_UNKNOWN = -1
+    }
+}
