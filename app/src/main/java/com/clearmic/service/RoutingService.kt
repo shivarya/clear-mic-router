@@ -1,5 +1,6 @@
 package com.clearmic.service
 
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -82,7 +83,7 @@ class RoutingService : LifecycleService() {
                 return START_NOT_STICKY
             }
         }
-        startForegroundCompat()
+        if (!startForegroundCompat()) return START_NOT_STICKY
         startMonitoring()
         return START_STICKY
     }
@@ -178,12 +179,25 @@ class RoutingService : LifecycleService() {
         receiverRegistered = false
     }
 
-    private fun startForegroundCompat() {
+    /**
+     * @return false when the OS refuses the foreground promotion (e.g. a Quick Settings tap
+     * from the lockscreen lands outside the FGS-start exemption) — this used to crash the
+     * whole process with ForegroundServiceStartNotAllowedException.
+     */
+    private fun startForegroundCompat(): Boolean {
         val notification = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-        } else {
-            startForeground(NOTIF_ID, notification)
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            } else {
+                startForeground(NOTIF_ID, notification)
+            }
+            true
+        } catch (e: ForegroundServiceStartNotAllowedException) {
+            DiagnosticsLog.add("Service", "OS denied foreground start — open the app and re-enable")
+            RouterState.setEnabled(false)
+            stopSelf()
+            false
         }
     }
 

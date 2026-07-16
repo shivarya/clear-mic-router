@@ -41,11 +41,64 @@ class HfpPolicyService() : IHfpPolicyService.Stub() {
     }
 
     private val context: Context by lazy {
-        providedContext ?: systemContext()
+        providedContext ?: runCatching { systemContext() }.getOrNull()
+            ?: error("No usable context in Shizuku process")
     }
 
-    private val adapter: BluetoothAdapter? by lazy {
-        (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+    /**
+     * Resolving the adapter inside the Shizuku user-service (shell uid) process is finicky:
+     * the Context Shizuku hands us has no BLUETOOTH_SERVICE registered, so the obvious
+     * `context.getSystemService(...)` returns null (this used to make every forbid a silent
+     * no-op). Try each context we can obtain, then fall back to the static default adapter,
+     * which resolves through the `IBluetoothManager` binder that the shell uid can reach.
+     */
+    private val adapter: BluetoothAdapter? by lazy { resolveAdapter() }
+
+    private fun resolveAdapter(): BluetoothAdapter? {
+        val tiers = listOf<Pair<String, () -> BluetoothAdapter?>>(
+            "providedContext.getSystemService" to {
+                (providedContext?.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+            },
+            "systemContext.getSystemService" to {
+                (systemContext().getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+            },
+            "getDefaultAdapter" to {
+                @Suppress("DEPRECATION")
+                BluetoothAdapter.getDefaultAdapter()
+            },
+            "IBluetoothManager binder" to { adapterFromBinder() },
+        )
+        for ((name, resolve) in tiers) {
+            val result = runCatching { resolve() }
+            val adapter = result.getOrNull()
+            if (adapter != null) {
+                Log.i(TAG, "BluetoothAdapter resolved via $name")
+                return adapter
+            }
+            Log.w(TAG, "adapter tier '$name' -> ${result.exceptionOrNull()?.let { "threw ${it.javaClass.simpleName}: ${it.message}" } ?: "null"}")
+        }
+        return null
+    }
+
+    /**
+     * Last resort: the Shizuku process never ran the app bootstrap (ActivityThread) that
+     * registers BluetoothFrameworkInitializer, so getDefaultAdapter() reports
+     * "BluetoothServiceManager is null". Construct and register a BluetoothServiceManager
+     * ourselves (its ServiceRegisterer resolves the `bluetooth_manager` binder lazily, which
+     * the shell uid can reach), then getDefaultAdapter() constructs normally.
+     */
+    private fun adapterFromBinder(): BluetoothAdapter? {
+        val fwInit = Class.forName("android.bluetooth.BluetoothFrameworkInitializer")
+        val setter = fwInit.getDeclaredMethod(
+            "setBluetoothServiceManager",
+            Class.forName("android.os.BluetoothServiceManager"),
+        ).apply { isAccessible = true }
+        val bsm = Class.forName("android.os.BluetoothServiceManager")
+            .getDeclaredConstructor().apply { isAccessible = true }.newInstance()
+        // No-op if the framework was already primed (throws IllegalStateException, ignore).
+        runCatching { setter.invoke(null, bsm) }
+        @Suppress("DEPRECATION")
+        return BluetoothAdapter.getDefaultAdapter()
     }
 
     override fun destroy() {

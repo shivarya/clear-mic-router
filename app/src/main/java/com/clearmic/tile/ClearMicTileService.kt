@@ -20,6 +20,12 @@ class ClearMicTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
+        // A tap on the lockscreen is outside the tile's FGS-start exemption and used to
+        // crash the service with ForegroundServiceStartNotAllowedException — unlock first.
+        if (isLocked) unlockAndRun { toggle() } else toggle()
+    }
+
+    private fun toggle() {
         val turningOn = !RouterState.enabled.value
         if (turningOn) {
             RoutingService.start(this)

@@ -12,3 +12,5 @@ bin/
 .externalNativeBuild
 .cxx
 local.properties
+# Dated session/debug handoff notes — local continuity only, keep the public repo clean
+SESSION-*.md

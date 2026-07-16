@@ -93,6 +93,7 @@ class CommunicationRouter(context: Context) {
         DiagnosticsLog.add("Router", "Hold session started (want $output)")
         val myEpoch = epoch
         sessionScope?.launch { initialAssert(myEpoch) }
+        sessionScope?.launch { routeWatchdog(myEpoch) }
     }
 
     /** End the hold session: report the outcome, release the route, return to IDLE. */
@@ -167,10 +168,7 @@ class CommunicationRouter(context: Context) {
                     false
                 }
             }
-            if (held) {
-                verificationTicks(myEpoch)
-                return
-            }
+            if (held) return // routeWatchdog keeps verifying from here
         }
         synchronized(this) {
             if (epoch != myEpoch) return
@@ -179,23 +177,36 @@ class CommunicationRouter(context: Context) {
     }
 
     /**
-     * Some OEM stacks grab the route without firing the device-changed callback. Poll at
-     * t+1s and t+3s after the first successful assert and synthesize the missed event.
+     * Some stacks grab the route without ever firing the device-changed callback. Worst
+     * offender: telecom-managed calls (WhatsApp on recent Android) where the system audio-mode
+     * owner outranks us — our [AudioManager.setCommunicationDevice] returns true but the route
+     * never actually moves, so there is no event to react to. Poll for the whole hold session
+     * and synthesize the missed events; without this the state machine can sit in HELD showing
+     * "phone mic active" while the call is really still on the Bluetooth mic.
      */
-    private suspend fun verificationTicks(myEpoch: Int) {
-        for (delayMs in listOf(1000L, 2000L)) {
-            delay(delayMs)
-            val current = audioManager.communicationDevice
+    private suspend fun routeWatchdog(myEpoch: Int) {
+        while (true) {
+            delay(WATCHDOG_PERIOD_MS)
             synchronized(this) {
-                if (epoch != myEpoch || status != RouteStatus.HELD) return
-                if (current == null || !isBuiltIn(current)) {
+                if (epoch != myEpoch || status == RouteStatus.LOST || status == RouteStatus.IDLE) return
+            }
+            val current = audioManager.communicationDevice
+            if (current != null && isBuiltIn(current)) continue
+            val actionable = synchronized(this) {
+                if (epoch != myEpoch || status == RouteStatus.LOST || status == RouteStatus.IDLE) return
+                // While ASSERTING the initial-assert retries own the route; don't count steals yet.
+                if (status == RouteStatus.HELD || status == RouteStatus.FIGHTING) {
                     DiagnosticsLog.add(
                         "Router",
-                        "Verify tick: route is ${current?.let { describe(it) } ?: "none"} — callback missed",
+                        "Watchdog: route is ${current?.let { describe(it) } ?: "none"} — " +
+                            "grab without callback (the call's app may control routing)",
                     )
+                    true
+                } else {
+                    false
                 }
             }
-            if (current == null || !isBuiltIn(current)) onDeviceChanged(current, synthetic = true)
+            if (actionable) onDeviceChanged(current, synthetic = true)
         }
     }
 
@@ -371,5 +382,6 @@ class CommunicationRouter(context: Context) {
         private const val EARLY_WINDOW_MS = 10_000L
         private const val LATE_REPEAT_WINDOW_MS = 15_000L
         private const val REASSERT_DEBOUNCE_MS = 400L
+        private const val WATCHDOG_PERIOD_MS = 2_000L
     }
 }

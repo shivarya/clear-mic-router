@@ -68,8 +68,12 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 1. Open the app and grant the requested permissions.
 2. Flip **Auto-engage on calls** on.
 3. (Recommended) Add the **Clear Mic** Quick Settings tile so you can toggle per call.
-4. (Strongly recommended for TWS earbuds) Enable the **Shizuku reliability upgrade** in the app — or manually turn **"Phone calls" OFF** for your earbuds in Android's Bluetooth settings. Either way, calls then always land on the phone mic with no route fight. Remember: the buds are silent *during* calls either way — that's the tradeoff above.
-5. Make a call (WhatsApp or cellular). Watch the status line / notification: **Active** means the phone mic is carrying the call. Check the **Route log** afterwards to see what happened.
+4. **Make it reliable — pick one (needed for TWS earbuds, and required for WhatsApp on recent Android):**
+   - **Recommended for everyone: turn "Phone calls" OFF for your earbuds** in Android's Bluetooth settings (⚙️ next to the device → toggle off "Phone calls" / "HD calls"). One-time, **survives reboots**, no extra apps. Your buds keep playing media; they just can't carry calls until you flip it back.
+   - **Power users: enable the Shizuku reliability upgrade** in the app to automate exactly that toggle per session. Needs [Shizuku](https://shizuku.rikka.app/) running — which, without root, must be **re-started after every reboot** via wireless debugging. Great on a rooted device (auto-starts); not something to rely on otherwise.
+
+   Without one of these, plain routing is **best-effort**: on WhatsApp/recent Android the system can silently keep the call on the earbud mic (see [OEM caveats](#oem-caveats)).
+5. Make a call (WhatsApp or cellular). Watch the status line / notification: **Active** means the phone mic is carrying the call. Check the **Route log** afterwards to see what happened — it will honestly say if Bluetooth kept the route.
 
 ## How it works
 
@@ -87,10 +91,41 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 ## OEM caveats
 
-- The core mechanism is plain AOSP — there is **no manufacturer-specific code**. But some OEM dialers/telephony stacks re-force Bluetooth or reject `setCommunicationDevice()` from third-party apps for **cellular** calls. The app detects this and reports it honestly (status "Lost — this phone rejects in-call routing by apps") instead of pretending. On such devices the **Shizuku upgrade is the fix** — with the call-audio profile off, the OS routes to the phone mic natively and there is nothing to reject. VoIP calls (WhatsApp) are far less affected either way.
+- The core mechanism is plain AOSP — there is **no manufacturer-specific code**. But some OEM dialers/telephony stacks re-force Bluetooth or reject `setCommunicationDevice()` from third-party apps for **cellular** calls. The app detects this and reports it honestly (status "Lost — this phone rejects in-call routing by apps") instead of pretending. On such devices the **Shizuku upgrade is the fix** — with the call-audio profile off, the OS routes to the phone mic natively and there is nothing to reject.
+- **WhatsApp on recent Android (Pixel on Android 16/17 observed):** WhatsApp calls are now telecom-managed system calls (`MODE_IN_CALL` set by `com.android.server.telecom`), and the platform's route arbitration gives the audio-mode owner priority. A third-party `setCommunicationDevice()` is *accepted* (`true`) but silently outranked, and no device-changed callback fires. The route-hold watchdog polls the actual route for the whole call so this is detected and reported as "Bluetooth kept taking the call" instead of a false "Active". On these builds the **Shizuku upgrade (or manually turning the earbuds' "Phone calls" profile off) is the only mechanism that works** — treat the no-Shizuku fight as best-effort.
 - Aggressive battery managers (some Xiaomi/Oppo/Vivo builds) may kill the foreground service; whitelist the app from battery optimization if the notification disappears.
 - LE Audio earbuds show up as "Bluetooth LE headset" in the route log; both HFP and LE Audio profiles are handled.
 - If you uninstall the app while the Shizuku upgrade is applied, your earbuds' "Phone calls" toggle stays off — re-enable it manually in Bluetooth settings.
+
+## For developers — the no-root ceiling & why Shizuku isn't the end-user answer
+
+If you're forking this to ship, understand the platform limits up front:
+
+- **No public API lets a third-party app force the mic on a telecom-managed call.**
+  `setCommunicationDevice()` is the only public lever, and on modern Android the telecom stack
+  (which now runs **WhatsApp** and other VoIP as system calls) outranks it — your call returns
+  `true` and is silently ignored, with **no callback**. The `routeWatchdog` in
+  [`CommunicationRouter.kt`](app/src/main/java/com/clearmic/audio/CommunicationRouter.kt) exists
+  precisely to detect that and report it honestly instead of showing a false "Active".
+- **The only thing that *reliably* forces the phone mic is removing the earbuds' call-audio
+  (HFP/LE) profile** so no Bluetooth mic exists for the call to use. Two ways to do that:
+  1. **The user toggles "Phone calls" off** for the device in system Bluetooth settings — a
+     one-time action that survives reboots and needs nothing installed. **This is the path to
+     lead with in any published build.**
+  2. **Shizuku** (`setConnectionPolicy` is `@SystemApi`/`BLUETOOTH_PRIVILEGED`, reachable from a
+     Shizuku shell-uid UserService) automates that toggle. But on non-rooted devices Shizuku must
+     be **restarted after every reboot** via wireless debugging — acceptable for a developer,
+     not for the general public. Treat it as an optional power-user upgrade, not a requirement.
+- Getting the `BluetoothAdapter` inside the Shizuku process is non-obvious: the bare shell
+  process skips the app bootstrap that registers `BluetoothFrameworkInitializer`, so
+  `getSystemService()` / `getDefaultAdapter()` fail. See
+  [`HfpPolicyService.adapterFromBinder()`](app/src/main/java/com/clearmic/shizuku/HfpPolicyService.kt)
+  for the working reflection that registers a `BluetoothServiceManager` first.
+
+Bottom line for maintainers: the honest product is *routing control + honest status*, with the
+manual Bluetooth toggle as the reliable everyday fix and Shizuku as automation for those who can
+run it. Don't market "phone mic on every WhatsApp call" as automatic-with-no-setup — the OS
+won't allow it without one of the two profile-off mechanisms above.
 
 ## Tech stack
 
@@ -99,6 +134,7 @@ Kotlin 2.0 · Jetpack Compose (Material 3) · AGP 8.7 · Gradle 8.14 · minSdk 3
 ## Roadmap
 
 - [x] ~~Shizuku-based call-audio profile toggle~~ — shipped as the reliability upgrade.
+- [ ] **Guided "Phone calls"-off flow for non-Shizuku users** — deep-link to the earbuds' Bluetooth device page (`ACTION_BLUETOOTH_SETTINGS`) and use the route watchdog to detect whether HFP still grabbed the call, prompting the user. This is the reboot-proof, no-extra-app path that should be the default onboarding (see the developer notes above).
 - [ ] Per-app routing rules (e.g. auto-engage only for WhatsApp).
 - [ ] Optional personalized voice isolation (VoiceFilter-Lite) — note this needs root or a standalone VoIP pipeline; documented but out of scope for the no-root core.
 
