@@ -185,7 +185,7 @@ fun HomeScreen(onRequestPermissions: () -> Unit) {
 
                     HorizontalDivider()
 
-                    Text("Listen through", fontWeight = FontWeight.SemiBold)
+                    Text("Phone output (when not using earbuds)", fontWeight = FontWeight.SemiBold)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         val earpieceSelected = output == CommunicationRouter.Output.EARPIECE
                         FilterChip(
@@ -211,10 +211,11 @@ fun HomeScreen(onRequestPermissions: () -> Unit) {
                         )
                     }
                     Text(
-                        "While this is active the whole call moves to the phone — you talk and " +
-                            "listen through the phone, and your earbuds resume media after the " +
-                            "call. Android cannot keep call audio in the earbuds while the phone " +
-                            "mic is in use.",
+                        "With the earbuds-audio mode below (Shizuku), you keep listening in your " +
+                            "earbuds while only the mic moves to the phone. This Earpiece/Speaker " +
+                            "choice is the fallback used when that mode is off or unavailable — " +
+                            "then the whole call moves to the phone and your earbuds resume media " +
+                            "afterwards.",
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
@@ -245,6 +246,7 @@ private fun ShizukuCard(prefs: Prefs) {
     val ticker by ShizukuHfpProfileController.refreshTicker.collectAsState()
     var status by remember { mutableStateOf(controller.status()) }
     var upgradeOn by remember { mutableStateOf(prefs.shizukuUpgradeEnabled) }
+    var keepBuds by remember { mutableStateOf(prefs.keepBudsOutput) }
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(ticker) { status = controller.status() }
@@ -267,9 +269,13 @@ private fun ShizukuCard(prefs: Prefs) {
                             prefs.shizukuUpgradeEnabled = on
                             scope.launch {
                                 if (on) {
-                                    if (RouterState.enabled.value) controller.setCallAudioForbidden(true)
+                                    if (RouterState.enabled.value) {
+                                        controller.setCallAudioForbidden(true)
+                                        if (prefs.keepBudsOutput) controller.setBudsCallOutput(true)
+                                    }
                                 } else {
                                     controller.setCallAudioForbidden(false)
+                                    controller.setBudsCallOutput(false)
                                 }
                                 status = controller.status()
                             }
@@ -279,12 +285,58 @@ private fun ShizukuCard(prefs: Prefs) {
             }
 
             Text(
-                "Automatically turns OFF your earbuds' \"Phone calls\" profile while routing is " +
-                    "enabled, so calls always land on the phone mic with zero fighting — the most " +
+                "Automatically turns OFF your earbuds' \"Phone calls\" (HFP) profile while routing " +
+                    "is enabled, so the mic always lands on the phone with zero fighting — the most " +
                     "reliable mode on any Android brand, and the cleanest fix for WhatsApp calls. " +
-                    "Media audio in the earbuds is unaffected. Needs the free Shizuku app (no root).",
+                    "Needs the free Shizuku app (no root).",
                 style = MaterialTheme.typography.bodySmall,
             )
+
+            if (status == ShizukuStatus.READY || status == ShizukuStatus.APPLIED ||
+                status == ShizukuStatus.FAILED
+            ) {
+                HorizontalDivider()
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.padding(end = 12.dp)) {
+                        Text("Keep audio in earbuds", fontWeight = FontWeight.Medium)
+                        Text(
+                            "You keep listening through your earbuds; only the mic uses the phone.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    Switch(
+                        checked = keepBuds,
+                        onCheckedChange = { on ->
+                            keepBuds = on
+                            prefs.keepBudsOutput = on
+                            scope.launch {
+                                if (upgradeOn && RouterState.enabled.value) {
+                                    controller.setBudsCallOutput(on)
+                                }
+                                status = controller.status()
+                            }
+                        },
+                    )
+                }
+                Text(
+                    if (keepBuds) {
+                        "Tries to keep call audio on your earbuds' A2DP link while the phone's mic + " +
+                            "noise suppression handle your voice. Heads up: many phones suspend A2DP " +
+                            "during a call and won't send call audio to the earbuds no matter what — " +
+                            "then it falls back to the phone earpiece (your mic still moves to the " +
+                            "phone). The app checks each call and tells you which happened in the " +
+                            "route log. Best-quality earbud calls need LE Audio earbuds."
+                    } else {
+                        "Off: the whole call uses the phone (earpiece/speaker above). Turn on to " +
+                            "try keeping the audio in your earbuds while the phone takes the mic."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
 
             when (status) {
                 ShizukuStatus.NOT_INSTALLED -> Text(

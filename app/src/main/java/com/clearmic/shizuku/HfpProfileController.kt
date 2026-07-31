@@ -44,4 +44,21 @@ interface HfpProfileController {
      * Returns true when the operation succeeded or there was nothing to do.
      */
     suspend fun setCallAudioForbidden(forbid: Boolean): Boolean
+
+    /**
+     * Pin (true) or clear (false) call *output* onto the connected earbuds' A2DP sink, so the
+     * listener keeps hearing through the earbuds while the mic (with HFP forbidden) uses the
+     * phone. Only meaningful alongside [setCallAudioForbidden]. Returns true on success or when
+     * there was nothing to do (e.g. no earbuds connected yet).
+     */
+    suspend fun setBudsCallOutput(enable: Boolean): Boolean
+
+    /**
+     * Whether call output is *actually* on the earbuds right now (true) or the platform
+     * overrode the pin back to the phone earpiece/speaker (false); null if it can't be
+     * determined. Call mid-call — many phones suspend A2DP during a call and refuse to route
+     * call audio there regardless of the pin, so this is how the app reports the truth instead
+     * of assuming the pin worked.
+     */
+    suspend fun isCallOutputOnBuds(): Boolean?
 }

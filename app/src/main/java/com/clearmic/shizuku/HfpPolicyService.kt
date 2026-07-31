@@ -6,6 +6,8 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.os.Build
 import android.util.Log
 import androidx.annotation.Keep
@@ -169,6 +171,121 @@ class HfpPolicyService() : IHfpPolicyService.Stub() {
         return sb.toString()
     }
 
+    /**
+     * Pin the telephony/communication output strategy (STRATEGY_PHONE) to the connected
+     * earbuds' A2DP sink. Together with the HFP forbid (which strips SCO so the mic falls to
+     * the phone's built-in mic), this is what keeps the *listener* in the earbuds while the
+     * *talker* uses the phone mic — Android's default would drop call output onto the phone
+     * earpiece once SCO is gone. Uses the hidden AudioSystem role API, which the shell uid can
+     * call because it holds MODIFY_AUDIO_ROUTING.
+     */
+    override fun pinCallOutputToBuds(): String {
+        val results = JSONArray()
+        val a2dpDevices = withProfileProxy(BluetoothProfile.A2DP) { proxy ->
+            runCatching { proxy.connectedDevices }.getOrDefault(emptyList())
+        }.orEmpty()
+        if (a2dpDevices.isEmpty()) {
+            Log.w(TAG, "pinCallOutputToBuds: no connected A2DP device")
+            return results.toString()
+        }
+        val strategy = phoneStrategyId()
+        val attrs = a2dpDevices.map {
+            audioDeviceAttributes(roleOutput, AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, it.address)
+        }
+        val status = runCatching { setDevicesRoleForStrategy(strategy, deviceRolePreferred, attrs) }
+            .getOrElse {
+                Log.w(TAG, "setDevicesRoleForStrategy failed", it)
+                return results.toString()
+            }
+        for (device in a2dpDevices) {
+            Log.i(TAG, "pin call output ${device.address} strategy=$strategy status=$status")
+            results.put(
+                JSONObject()
+                    .put("addr", device.address)
+                    .put("name", runCatching { device.name }.getOrNull() ?: device.address)
+                    .put("strategy", strategy)
+                    .put("status", status),
+            )
+        }
+        return results.toString()
+    }
+
+    override fun clearCallOutputPin(): String {
+        val strategy = phoneStrategyId()
+        val status = runCatching { clearDevicesRoleForStrategy(strategy, deviceRolePreferred) }
+            .getOrElse {
+                Log.w(TAG, "clearDevicesRoleForStrategy failed", it)
+                -1
+            }
+        Log.i(TAG, "clear call output pin strategy=$strategy status=$status")
+        return JSONObject().put("strategy", strategy).put("status", status).toString()
+    }
+
+    override fun currentCallOutputType(): Int = runCatching {
+        val voiceAttrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).build()
+        val devices = getDevicesForAttributes(voiceAttrs)
+        val first = devices.firstOrNull() ?: return -1
+        audioDeviceAttributesClass.getMethod("getType").invoke(first) as Int
+    }.getOrElse {
+        Log.w(TAG, "currentCallOutputType failed", it)
+        -1
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun getDevicesForAttributes(attrs: AudioAttributes): List<Any> = runCatching {
+        audioSystemClass.getMethod("getDevicesForAttributes", AudioAttributes::class.java, Boolean::class.javaPrimitiveType)
+            .invoke(null, attrs, false) as List<Any>
+    }.recoverCatching {
+        audioSystemClass.getMethod("getDevicesForAttributes", AudioAttributes::class.java)
+            .invoke(null, attrs) as List<Any>
+    }.getOrDefault(emptyList())
+
+    // ---- Hidden AudioSystem role API (privileged output routing) ----
+
+    private val audioSystemClass by lazy { Class.forName("android.media.AudioSystem") }
+    private val audioDeviceAttributesClass by lazy { Class.forName("android.media.AudioDeviceAttributes") }
+    private val roleOutput by lazy { audioDeviceAttributesClass.getField("ROLE_OUTPUT").getInt(null) }
+    private val deviceRolePreferred by lazy { audioSystemClass.getField("DEVICE_ROLE_PREFERRED").getInt(null) }
+
+    private fun audioDeviceAttributes(role: Int, type: Int, address: String): Any =
+        audioDeviceAttributesClass
+            .getConstructor(Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, String::class.java)
+            .newInstance(role, type, address)
+
+    private fun setDevicesRoleForStrategy(strategy: Int, role: Int, devices: List<Any>): Int =
+        audioSystemClass.getMethod(
+            "setDevicesRoleForStrategy",
+            Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, List::class.java,
+        ).invoke(null, strategy, role, devices) as Int
+
+    private fun clearDevicesRoleForStrategy(strategy: Int, role: Int): Int =
+        audioSystemClass.getMethod(
+            "clearDevicesRoleForStrategy",
+            Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+        ).invoke(null, strategy, role) as Int
+
+    /**
+     * The product-strategy id that governs voice-call output. Resolve it by asking which
+     * strategy handles USAGE_VOICE_COMMUNICATION; fall back to the stable legacy STRATEGY_PHONE
+     * id (1) if the hidden strategy list isn't reachable.
+     */
+    private fun phoneStrategyId(): Int = runCatching {
+        val apsClass = Class.forName("android.media.audiopolicy.AudioProductStrategy")
+        @Suppress("UNCHECKED_CAST")
+        val strategies = apsClass.getMethod("getAudioProductStrategies").invoke(null) as List<Any>
+        val voiceAttrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).build()
+        for (s in strategies) {
+            val supports = runCatching {
+                apsClass.getMethod("supportsAudioAttributes", AudioAttributes::class.java)
+                    .invoke(s, voiceAttrs) as Boolean
+            }.getOrDefault(false)
+            if (supports) return@runCatching apsClass.getMethod("getId").invoke(s) as Int
+        }
+        PHONE_STRATEGY_FALLBACK
+    }.getOrDefault(PHONE_STRATEGY_FALLBACK)
+
     private fun callAudioProfiles(): List<Int> = buildList {
         add(BluetoothProfile.HEADSET)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) add(BluetoothProfile.LE_AUDIO)
@@ -243,5 +360,9 @@ class HfpPolicyService() : IHfpPolicyService.Stub() {
         private const val POLICY_FORBIDDEN = 0
         private const val POLICY_ALLOWED = 100
         private const val POLICY_UNKNOWN = -1
+
+        // Legacy STRATEGY_PHONE id — the audio policy engine's voice-call output strategy.
+        // Used only if the hidden AudioProductStrategy list can't be queried.
+        private const val PHONE_STRATEGY_FALLBACK = 1
     }
 }

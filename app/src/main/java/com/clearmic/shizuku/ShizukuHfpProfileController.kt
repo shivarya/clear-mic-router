@@ -4,6 +4,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.media.AudioDeviceInfo
 import android.os.IBinder
 import com.clearmic.BuildConfig
 import com.clearmic.core.DiagnosticsLog
@@ -49,6 +50,39 @@ class ShizukuHfpProfileController(
         lastFailed = !ok
         poke()
         return ok
+    }
+
+    override suspend fun setBudsCallOutput(enable: Boolean): Boolean {
+        if (!pingShizuku() || !hasPermission()) return false
+        val result = withService { if (enable) it.pinCallOutputToBuds() else it.clearCallOutputPin() }
+            ?: return false
+        if (enable) {
+            val pinned = runCatching { JSONArray(result) }.getOrNull()
+            if (pinned == null || pinned.length() == 0) {
+                DiagnosticsLog.add("Shizuku", "Earbud output: no connected earbuds to pin yet (will apply on connect)")
+                return true
+            }
+            var anyOk = false
+            for (i in 0 until pinned.length()) {
+                val entry = pinned.optJSONObject(i) ?: continue
+                val ok = entry.optInt("status", -1) == 0
+                anyOk = anyOk || ok
+                DiagnosticsLog.add(
+                    "Shizuku",
+                    "Keep call output in earbuds: ${entry.optString("name")} ok=$ok",
+                )
+            }
+            return anyOk
+        }
+        DiagnosticsLog.add("Shizuku", "Cleared earbud call-output pin: $result")
+        return true
+    }
+
+    override suspend fun isCallOutputOnBuds(): Boolean? {
+        if (!pingShizuku() || !hasPermission()) return null
+        val type = withService { it.currentCallOutputType() } ?: return null
+        if (type < 0) return null
+        return type in BUD_OUTPUT_TYPES
     }
 
     private suspend fun applyForbid(): Boolean {
@@ -151,6 +185,13 @@ class ShizukuHfpProfileController(
         const val PERMISSION_REQUEST_CODE = 4711
         private const val SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
         private const val BIND_TIMEOUT_MS = 10_000L
+
+        /** AudioDeviceInfo output types that mean "you're hearing it in the earbuds". */
+        private val BUD_OUTPUT_TYPES = setOf(
+            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+            AudioDeviceInfo.TYPE_BLE_HEADSET,
+            AudioDeviceInfo.TYPE_BLE_SPEAKER,
+        )
 
         private val userServiceArgs = Shizuku.UserServiceArgs(
             ComponentName(BuildConfig.APPLICATION_ID, HfpPolicyService::class.java.name),

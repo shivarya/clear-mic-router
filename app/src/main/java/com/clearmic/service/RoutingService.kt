@@ -51,6 +51,10 @@ class RoutingService : LifecycleService() {
     private var notifJob: Job? = null
     private var receiverRegistered = false
 
+    /** True for the duration of a call being served through the earbud-output path. */
+    @Volatile
+    private var budsCallActive = false
+
     /** Re-applies the Shizuku policy when a headset (re)connects while we're enabled. */
     private val headsetReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -61,7 +65,7 @@ class RoutingService : LifecycleService() {
                 lifecycleScope.launch {
                     // Let the stack finish its connection burst before pulling the profile.
                     delay(1500)
-                    shizuku.setCallAudioForbidden(true)
+                    applyShizukuPolicy(true)
                 }
             }
         }
@@ -96,11 +100,31 @@ class RoutingService : LifecycleService() {
             context = this,
             onCallActive = {
                 if (prefs.enabled && !RouterState.simulatedSessionActive.value) {
-                    router.beginHold(prefs.output)
+                    if (budsOutputMode()) {
+                        // Mic already on the phone (HFP forbidden) and call output pinned to the
+                        // earbuds' A2DP — don't run the router, which would grab the built-in
+                        // output and defeat the whole point. Just reflect the state, then verify
+                        // the pin actually stuck (many phones suspend A2DP during a call and drop
+                        // output to the earpiece regardless).
+                        budsCallActive = true
+                        RouterState.setMicLabel(BUDS_OUTPUT_LABEL)
+                        RouterState.setStatus(RouteStatus.HELD)
+                        DiagnosticsLog.add("Call", "Earbud output mode — mic on phone, aiming to keep audio in earbuds")
+                        verifyBudsOutputSoon()
+                    } else {
+                        budsCallActive = false
+                        router.beginHold(prefs.output)
+                    }
                 }
             },
             onCallEnded = {
-                router.endHold()
+                if (budsCallActive) {
+                    budsCallActive = false
+                    RouterState.setMicLabel("Default")
+                    RouterState.setStatus(RouteStatus.IDLE)
+                } else {
+                    router.endHold()
+                }
             },
         ).also { it.start() }
 
@@ -114,7 +138,54 @@ class RoutingService : LifecycleService() {
 
         registerHeadsetReceiver()
         if (prefs.shizukuUpgradeEnabled) {
-            lifecycleScope.launch { shizuku.setCallAudioForbidden(true) }
+            lifecycleScope.launch { applyShizukuPolicy(true) }
+        }
+    }
+
+    /**
+     * Whether calls should be served through the earbud-output path (earbuds keep the audio,
+     * phone takes the mic). Requires the earbuds' HFP to actually be forbidden right now
+     * (non-empty [Prefs.savedPolicies]) — otherwise their HFP would grab the call mic, so we
+     * fall back to the phone-output path. This gate stays honest regardless of whether the
+     * policy was applied by this service or by the in-app Shizuku toggle.
+     */
+    private fun budsOutputMode(): Boolean =
+        prefs.keepBudsOutput && prefs.shizukuUpgradeEnabled && prefs.savedPolicies.isNotEmpty()
+
+    /**
+     * Apply (enable=true) or undo the Shizuku-privileged policy: forbid the earbuds' call-audio
+     * profiles so the mic falls to the phone, and — when [Prefs.keepBudsOutput] is on — pin call
+     * output to the earbuds' A2DP so the listener stays in the earbuds.
+     */
+    private suspend fun applyShizukuPolicy(enable: Boolean) {
+        shizuku.setCallAudioForbidden(enable)
+        if (prefs.keepBudsOutput) shizuku.setBudsCallOutput(enable)
+    }
+
+    /**
+     * A short beat after the call settles, check whether call output *actually* reached the
+     * earbuds or the platform overrode the pin back to the phone earpiece (A2DP is suspended
+     * during calls on many phones). Report the truth rather than assuming the pin held.
+     */
+    private fun verifyBudsOutputSoon() {
+        lifecycleScope.launch {
+            delay(2000)
+            if (!budsCallActive) return@launch
+            when (shizuku.isCallOutputOnBuds()) {
+                true -> {
+                    RouterState.setMicLabel(BUDS_OUTPUT_LABEL)
+                    DiagnosticsLog.add("Call", "Confirmed: call audio is in your earbuds, mic on the phone")
+                }
+                false -> {
+                    RouterState.setMicLabel(BUDS_OUTPUT_FALLBACK_LABEL)
+                    DiagnosticsLog.add(
+                        "Call",
+                        "This phone kept call audio on the earpiece (it won't send call audio to " +
+                            "the earbuds) — your mic is still on the phone",
+                    )
+                }
+                null -> Unit // couldn't determine; leave the optimistic label
+            }
         }
     }
 
@@ -124,13 +195,14 @@ class RoutingService : LifecycleService() {
         notifJob?.cancel()
         notifJob = null
         router.endHold()
+        budsCallActive = false
         RouterState.setEnabled(false)
         unregisterHeadsetReceiver()
         DiagnosticsLog.add("Service", "Routing service stopping")
-        if (prefs.shizukuUpgradeEnabled && prefs.savedPolicies.isNotEmpty()) {
-            // Give the buds their call audio back before the service goes away.
+        if (prefs.shizukuUpgradeEnabled && (prefs.savedPolicies.isNotEmpty() || prefs.keepBudsOutput)) {
+            // Give the buds their call audio back and drop the output pin before we go away.
             lifecycleScope.launch {
-                shizuku.setCallAudioForbidden(false)
+                applyShizukuPolicy(false)
                 finishStop()
             }
         } else {
@@ -226,7 +298,9 @@ class RoutingService : LifecycleService() {
     }
 
     private fun notificationText(): String = when (RouterState.status.value) {
-        RouteStatus.HELD -> "Phone mic active — ${RouterState.micLabel.value}"
+        RouteStatus.HELD ->
+            if (budsCallActive) RouterState.micLabel.value
+            else "Phone mic active — ${RouterState.micLabel.value}"
         RouteStatus.ASSERTING -> "Call detected — engaging phone mic…"
         RouteStatus.FIGHTING -> "Re-applying phone mic — Bluetooth grabbed the call…"
         RouteStatus.LOST -> when (RouterState.lostReason.value) {
@@ -254,6 +328,8 @@ class RoutingService : LifecycleService() {
         const val ACTION_STOP = "com.clearmic.STOP"
         private const val CHANNEL_ID = "routing"
         private const val NOTIF_ID = 42
+        private const val BUDS_OUTPUT_LABEL = "Earbuds audio · phone mic"
+        private const val BUDS_OUTPUT_FALLBACK_LABEL = "Earpiece · phone mic (phone blocks earbud call audio)"
 
         fun start(context: Context) {
             val intent = Intent(context, RoutingService::class.java)

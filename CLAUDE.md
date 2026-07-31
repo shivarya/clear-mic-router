@@ -29,7 +29,7 @@ cd "c:\Users\Ash\Documents\Projects\apps\clear-mic-router" ; .\gradlew.bat :app:
 | `audio/MicTester.kt` | No-call record test; `VOICE_COMMUNICATION` capture through the real `beginHold`. |
 | `service/RoutingService.kt` | Foreground service (type `microphone`); starts/ends hold sessions; re-applies Shizuku policy on headset reconnect; **`startForegroundCompat()` catches `ForegroundServiceStartNotAllowedException`** (no longer crashes). |
 | `tile/ClearMicTileService.kt` | QS tile; **unlocks before starting the FGS** (lockscreen taps used to crash). |
-| `shizuku/HfpPolicyService.kt` | Runs under Shizuku shell uid (holds `BLUETOOTH_PRIVILEGED`); flips `BluetoothHeadset`/`BluetoothLeAudio` `setConnectionPolicy` to forbid call audio on the buds. **`adapterFromBinder()` resolves the BluetoothAdapter** in the bare shell process (see below). |
+| `shizuku/HfpPolicyService.kt` | Runs under Shizuku shell uid (holds `BLUETOOTH_PRIVILEGED` + `MODIFY_AUDIO_ROUTING`); flips `BluetoothHeadset`/`BluetoothLeAudio` `setConnectionPolicy` to forbid call audio on the buds. **`adapterFromBinder()` resolves the BluetoothAdapter** in the bare shell process (see below). Also `pinCallOutputToBuds`/`clearCallOutputPin` (best-effort A2DP call-output pin via `AudioSystem.setDevicesRoleForStrategy`) and `currentCallOutputType` (reads the *actual* in-call output via `getDevicesForAttributes` so the app can report the truth — the pin is overridden on this Pixel, see hard facts). |
 | `shizuku/ShizukuHfpProfileController.kt` | App-side Shizuku binding + policy persistence (`Prefs.savedPolicies`) for safe restore. |
 | `MainActivity.kt` | `rearmServiceIfEnabled()` restarts the FGS on open (the `enabled` pref outlives the service). |
 | `core/DiagnosticsLog.kt` | In-memory ring buffer behind the in-app Route log. |
@@ -42,9 +42,23 @@ cd "c:\Users\Ash\Documents\Projects\apps\clear-mic-router" ; .\gradlew.bat :app:
   route → "phone mic + earbuds output" is impossible, for cellular *and* VoIP, even with root.
   Winning the route moves the **whole call** to the phone (earpiece/speaker); the buds keep
   **media** (A2DP) and resume it after the call. The user accepted this tradeoff.
+- **Proven 2026-07-20 with a shell-uid probe (not just docs):** even the privileged
+  preferred-device override can't beat this. `AudioSystem.setDevicesRoleForStrategy(STRATEGY_PHONE,
+  DEVICE_ROLE_PREFERRED, [A2DP buds])` from the shell uid *returns status=0 (accepted)* and the
+  readback confirms the pin, **but** in `MODE_IN_COMMUNICATION` the policy engine drops it —
+  `getDevicesForAttributes(VOICE_COMMUNICATION)` resolves to `earpiece`, not the pinned A2DP.
+  Outside a call it resolves to `bt_a2dp`; the moment a call sets communication mode, A2DP is
+  *suspended* (see `dumpsys audio` "Bluetooth A2DP suspended … applied true") and excluded from
+  the phone strategy's eligible device set. Forbidding HFP only removes `bt_sco` from that set;
+  it can't *add* A2DP → fallback is earpiece, never A2DP. So the earbud-output goal is blocked
+  for **third-party calls on HFP-only buds**, at every layer including privileged routing.
+  The only real paths: **LE Audio** buds (bidirectional call audio in-bud, good quality — but
+  the test buds realme Buds Air8 are HFP-only), or the sibling **ClearCall** app (owns the
+  pipeline, stays in media mode). Probe sources: scratchpad `probe/RouteProbe.java`.
 - `setCommunicationDevice()` is API 31+ (hence minSdk 31).
-- The shell uid (Shizuku, no root) **does** hold `BLUETOOTH_PRIVILEGED`, so hidden
-  `setConnectionPolicy()` works from a Shizuku UserService.
+- The shell uid (Shizuku, no root) **does** hold `BLUETOOTH_PRIVILEGED` *and*
+  `MODIFY_AUDIO_ROUTING` → hidden `setConnectionPolicy()` and `AudioSystem.setDevicesRoleForStrategy()`
+  both work from a Shizuku UserService (verified granted=true on `com.android.shell`).
 
 ## Two Android-17 bugs fixed 2026-07-16 (root causes — keep in mind)
 

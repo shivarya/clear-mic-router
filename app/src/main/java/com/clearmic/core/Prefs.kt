@@ -29,6 +29,17 @@ class Prefs(context: Context) {
         set(value) = sp.edit().putBoolean(KEY_SHIZUKU_UPGRADE, value).apply()
 
     /**
+     * With the Shizuku upgrade on, also try to pin call *output* to the earbuds' A2DP so you keep
+     * listening through the earbuds while the mic uses the phone. **Default OFF:** verified on
+     * Pixel 10 + HFP-only buds that the platform suspends A2DP during calls and overrides the pin
+     * back to the earpiece — so this is a best-effort opt-in that the app checks and reports
+     * honestly, not a behaviour we force on by default. See CLAUDE.md "Hard platform facts".
+     */
+    var keepBudsOutput: Boolean
+        get() = sp.getBoolean(KEY_KEEP_BUDS_OUTPUT, false)
+        set(value) = sp.edit().putBoolean(KEY_KEEP_BUDS_OUTPUT, value).apply()
+
+    /**
      * JSON snapshot of the per-device connection policies we overrode (from
      * HfpPolicyService.applyPolicy), kept so restore works even after process death.
      * Empty when no override is in force.
@@ -41,6 +52,7 @@ class Prefs(context: Context) {
         private const val KEY_ENABLED = "enabled"
         private const val KEY_OUTPUT = "output"
         private const val KEY_SHIZUKU_UPGRADE = "shizuku_upgrade"
+        private const val KEY_KEEP_BUDS_OUTPUT = "keep_buds_output"
         private const val KEY_SAVED_POLICIES = "saved_policies"
         private const val OUTPUT_EARPIECE = "earpiece"
         private const val OUTPUT_SPEAKER = "speaker"
